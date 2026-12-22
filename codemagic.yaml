@@ -1,0 +1,65 @@
+# Manual workflows only. Run on a reviewed branch of your own repository.
+workflows:
+  check-setup:
+    name: 1. Check setup
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: "27.2"
+      vars:
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check tools and project files without signing credentials
+        script: |
+          set -eu
+          xcodebuild -version
+          ruby -v
+          bundle --version
+          for f in Gemfile fastlane/Fastfile; do
+            test -f "$f" || { echo "Missing $f. Check the branch and project path."; exit 1; }
+          done
+          bundle install
+          bundle exec fastlane --version
+          grep -Eq 'lane[[:space:]]+:identifiers([[:space:]]|$)' fastlane/Fastfile || {
+            echo "Could not identify the identifiers lane. Check for imported lanes."
+            exit 1
+          }
+          echo "Setup passed. No provisioning lane was run."
+
+  add-identifiers:
+    name: 2. Add Identifiers
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: "27.2"
+      groups:
+        - apple_identifiers
+      vars:
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check required variables and private key format
+        script: |
+          set -eu
+          ruby -ropenssl -e '
+            names = %w[TEAMID GH_PAT MATCH_PASSWORD FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY]
+            missing = names.select { |n| ENV[n].to_s.strip.empty? }
+            abort("Missing variables: " + missing.join(", ")) unless missing.empty?
+            begin
+              key = OpenSSL::PKey.read(ENV.fetch("FASTLANE_KEY"))
+              abort("Expected an EC private key") unless key.is_a?(OpenSSL::PKey::EC) && key.private?
+            rescue OpenSSL::OpenSSLError, ArgumentError
+              abort("Check FASTLANE_KEY. Paste the complete multiline Apple .p8 contents.")
+            end
+            puts "Variables present and key parsed. Account access has not been checked."
+          '
+      - name: Install dependencies and suppress Fastlane Match tables
+        script: |
+          set -eu
+          bundle install
+          printer="$(bundle show fastlane)/match/lib/match/table_printer.rb"
+          test -f "$printer" || { echo "Fastlane Match table printer missing"; exit 1; }
+          sed -i '' '/puts(Terminal::Table.new(params))/d' "$printer"
+      - name: Create or update Apple identifiers
+        script: |
+          set -eu
+          bundle exec fastlane identifiers
