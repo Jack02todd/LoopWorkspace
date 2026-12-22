@@ -191,12 +191,21 @@ workflows:
         script: |
           #!/bin/bash
           set -euo pipefail
-          xcodebuild -version
-          xcodebuild -version | grep -Eq '^Xcode 27[.]1([.]|$)'
+          echo "Checking Xcode version..."
+          xcode_version=$(xcodebuild -version)
+          printf '%s\n' "$xcode_version"
+          if ! grep -Eq '^Xcode 27[.]1([.][0-9]+)?$' <<< "$xcode_version"; then
+            echo "Expected Xcode 27.1 or 27.1.x. Check the Codemagic build image." >&2
+            exit 1
+          fi
+          echo "Checking GitHub authentication..."
           export GH_TOKEN="$GH_PAT"
           gh api user --silent
+          echo "Synchronising submodule URLs..."
           git submodule sync --recursive
+          echo "Fetching pinned submodule commits..."
           git submodule update --init --recursive
+          echo "Building commit:"
           git rev-parse HEAD
       - name: Install dependencies and suppress Fastlane Match tables
         script: |
