@@ -1,0 +1,317 @@
+# No automatic triggers in this file. Run on a reviewed branch of your own repository.
+workflows:
+  check-setup:
+    name: 1. Check setup
+    instance_type: mac_mini_m2
+    max_build_duration: 15
+    environment:
+      xcode: "27.1"
+      vars:
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check tools and project files without signing credentials
+        script: |
+          set -eu
+          xcodebuild -version
+          ruby -v
+          bundle --version
+          for f in Gemfile fastlane/Fastfile; do
+            test -f "$f" || { echo "Missing $f. Check the branch and project path."; exit 1; }
+          done
+          bundle install
+          bundle exec fastlane --version
+          grep -Eq 'lane[[:space:]]+:identifiers([[:space:]]|$)' fastlane/Fastfile || {
+            echo "Could not identify the identifiers lane. Check for imported lanes."
+            exit 1
+          }
+          echo "Setup passed. No provisioning lane was run."
+
+  add-identifiers:
+    name: 2. Add Identifiers
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: "27.2"
+      groups:
+        - apple_identifiers
+      vars:
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check required variables and private key format
+        script: |
+          set -eu
+          ruby -ropenssl -e '
+            names = %w[TEAMID GH_PAT MATCH_PASSWORD FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY]
+            missing = names.select { |n| ENV[n].to_s.strip.empty? }
+            abort("Missing variables: " + missing.join(", ")) unless missing.empty?
+            begin
+              key = OpenSSL::PKey.read(ENV.fetch("FASTLANE_KEY"))
+              abort("Expected an EC private key") unless key.is_a?(OpenSSL::PKey::EC) && key.private?
+            rescue OpenSSL::OpenSSLError, ArgumentError
+              abort("Check FASTLANE_KEY. Paste the complete multiline Apple .p8 contents.")
+            end
+            puts "Variables present and key parsed. Account access has not been checked."
+          '
+      - name: Install dependencies and suppress Fastlane Match tables
+        script: |
+          set -eu
+          bundle install
+          printer="$(bundle show fastlane)/match/lib/match/table_printer.rb"
+          test -f "$printer" || { echo "Fastlane Match table printer missing"; exit 1; }
+          sed -i '' '/puts(Terminal::Table.new(params))/d' "$printer"
+      - name: Create or update Apple identifiers
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export GH_TOKEN="$GH_PAT"
+          export GITHUB_WORKSPACE="$PWD"
+          remote=$(git remote get-url origin)
+          [[ "$remote" =~ github\.com[:/]([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)/*$ ]] || {
+            echo "Could not determine GitHub owner from origin"; exit 1;
+          }
+          export GITHUB_REPOSITORY_OWNER="${BASH_REMATCH[1]}"
+          repo="${BASH_REMATCH[2]}"
+          export GITHUB_REPOSITORY="$GITHUB_REPOSITORY_OWNER/${repo%.git}"
+          echo "Using $GITHUB_REPOSITORY"
+          bundle exec fastlane identifiers
+
+  create-certificates:
+    name: 3. Create Certificates
+    instance_type: mac_mini_m2
+    max_build_duration: 20
+    environment:
+      xcode: "27.2"
+      groups:
+        - apple_identifiers
+      vars:
+        # Revocation affects other apps on this Apple team. Keep both off for normal runs.
+        ENABLE_NUKE_CERTS: "false"
+        FORCE_NUKE_CERTS: "false"
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check required variables and private key format
+        script: |
+          set -eu
+          ruby -ropenssl -e '
+            names = %w[TEAMID GH_PAT MATCH_PASSWORD FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY]
+            missing = names.select { |n| ENV[n].to_s.strip.empty? }
+            abort("Missing variables: " + missing.join(", ")) unless missing.empty?
+            begin
+              key = OpenSSL::PKey.read(ENV.fetch("FASTLANE_KEY"))
+              abort("Expected an EC private key") unless key.is_a?(OpenSSL::PKey::EC) && key.private?
+            rescue OpenSSL::OpenSSLError, ArgumentError
+              abort("Check FASTLANE_KEY. Paste the complete multiline Apple .p8 contents.")
+            end
+            puts "Variables present and key parsed. Account access has not been checked."
+          '
+      - name: Install dependencies and suppress Fastlane Match tables
+        script: |
+          set -eu
+          bundle install
+          printer="$(bundle show fastlane)/match/lib/match/table_printer.rb"
+          test -f "$printer" || { echo "Fastlane Match table printer missing"; exit 1; }
+          sed -i '' '/puts(Terminal::Table.new(params))/d' "$printer"
+      - name: Check and provision distribution certificates and profiles
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export GH_TOKEN="$GH_PAT"
+          export GITHUB_WORKSPACE="$PWD"
+          remote=$(git remote get-url origin)
+          [[ "$remote" =~ github\.com[:/]([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)/*$ ]] || {
+            echo "Could not determine GitHub owner from origin"; exit 1;
+          }
+          export GITHUB_REPOSITORY_OWNER="${BASH_REMATCH[1]}"
+          repo="${BASH_REMATCH[2]}"
+          export GITHUB_REPOSITORY="$GITHUB_REPOSITORY_OWNER/${repo%.git}"
+          echo "Using $GITHUB_REPOSITORY"
+          enabled=$(printf '%s' "$ENABLE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          force=$(printf '%s' "$FORCE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          status_file="$PWD/fastlane/new_certificate_needed.txt"
+          rm -f "$status_file"
+          failed=false
+          bundle exec fastlane certs || failed=true
+          bundle exec fastlane check_and_renew_certificates
+          needed=false
+          if [[ -f "$status_file" ]]; then
+            needed=$(tr -d '\r\n' < "$status_file")
+            case "$needed" in
+              true|false) ;;
+              *) echo "Unexpected certificate status. Stopping."; exit 1 ;;
+            esac
+          else
+            echo "No status file. Assuming no renewal requested."
+          fi
+          echo "new_certificate_needed=$needed"
+          if [[ "$force" == true || ( "$needed" == true && "$enabled" == true ) ]]; then
+            echo "Revoking distribution certificates and profiles for the team."
+            bundle exec fastlane nuke_certs
+            bundle exec fastlane certs
+            echo "Recreated signing credentials. Review other apps using this team."
+          elif [[ "$needed" == true ]]; then
+            echo "Renewal required but disabled. Review the Apple team before enabling renewal."
+            exit 1
+          elif [[ "$failed" == true ]]; then
+            echo "Match failed without a renewal request. Check the earlier errors, token access and Match password."
+            exit 1
+          else
+            echo "Certificate setup completed."
+          fi
+
+  build-loop:
+    name: 4. Build Loop and upload to TestFlight
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: "27.1"
+      groups:
+        - apple_identifiers
+      vars:
+        # Revocation affects other apps on this Apple team. Keep both off for normal runs.
+        ENABLE_NUKE_CERTS: "false"
+        FORCE_NUKE_CERTS: "false"
+        FASTLANE_SKIP_UPDATE_CHECK: "true"
+    scripts:
+      - name: Check required variables and private key format
+        script: |
+          set -eu
+          ruby -ropenssl -e '
+            names = %w[TEAMID GH_PAT MATCH_PASSWORD FASTLANE_KEY_ID FASTLANE_ISSUER_ID FASTLANE_KEY]
+            missing = names.select { |n| ENV[n].to_s.strip.empty? }
+            abort("Missing variables: " + missing.join(", ")) unless missing.empty?
+            begin
+              key = OpenSSL::PKey.read(ENV.fetch("FASTLANE_KEY"))
+              abort("Expected an EC private key") unless key.is_a?(OpenSSL::PKey::EC) && key.private?
+            rescue OpenSSL::OpenSSLError, ArgumentError
+              abort("Check FASTLANE_KEY. Paste the complete multiline Apple .p8 contents.")
+            end
+            puts "Variables present and key parsed. Account access has not been checked."
+          '
+      - name: Check Xcode and GitHub access, then fetch pinned submodules
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          echo "Checking Xcode version..."
+          xcode_version=$(xcodebuild -version)
+          printf '%s\n' "$xcode_version"
+          if ! grep -Eq '^Xcode 27[.]1([.][0-9]+)?$' <<< "$xcode_version"; then
+            echo "Expected Xcode 27.1 or 27.1.x. Check the Codemagic build image." >&2
+            exit 1
+          fi
+          echo "Checking GitHub authentication..."
+          export GH_TOKEN="$GH_PAT"
+          gh api user --silent
+          echo "Synchronising submodule URLs..."
+          git submodule sync --recursive
+          echo "Fetching pinned submodule commits..."
+          git submodule update --init --recursive
+          echo "Building commit:"
+          git rev-parse HEAD
+      - name: Install dependencies and suppress Fastlane Match tables
+        script: |
+          set -eu
+          bundle install
+          printer="$(bundle show fastlane)/match/lib/match/table_printer.rb"
+          test -f "$printer" || { echo "Fastlane Match table printer missing"; exit 1; }
+          sed -i '' '/puts(Terminal::Table.new(params))/d' "$printer"
+      - name: Check and provision distribution certificates and profiles
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export GH_TOKEN="$GH_PAT"
+          export GITHUB_WORKSPACE="$PWD"
+          remote=$(git remote get-url origin)
+          [[ "$remote" =~ github\.com[:/]([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)/*$ ]] || {
+            echo "Could not determine GitHub owner from origin"; exit 1;
+          }
+          export GITHUB_REPOSITORY_OWNER="${BASH_REMATCH[1]}"
+          repo="${BASH_REMATCH[2]}"
+          export GITHUB_REPOSITORY="$GITHUB_REPOSITORY_OWNER/${repo%.git}"
+          echo "Using $GITHUB_REPOSITORY"
+          enabled=$(printf '%s' "$ENABLE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          force=$(printf '%s' "$FORCE_NUKE_CERTS" | tr '[:upper:]' '[:lower:]')
+          status_file="$PWD/fastlane/new_certificate_needed.txt"
+          rm -f "$status_file"
+          failed=false
+          bundle exec fastlane certs || failed=true
+          bundle exec fastlane check_and_renew_certificates
+          needed=false
+          if [[ -f "$status_file" ]]; then
+            needed=$(tr -d '\r\n' < "$status_file")
+            case "$needed" in
+              true|false) ;;
+              *) echo "Unexpected certificate status. Stopping."; exit 1 ;;
+            esac
+          else
+            echo "No status file. Assuming no renewal requested."
+          fi
+          echo "new_certificate_needed=$needed"
+          if [[ "$force" == true || ( "$needed" == true && "$enabled" == true ) ]]; then
+            echo "Revoking distribution certificates and profiles for the team."
+            bundle exec fastlane nuke_certs
+            bundle exec fastlane certs
+            echo "Recreated signing credentials. Review other apps using this team."
+          elif [[ "$needed" == true ]]; then
+            echo "Renewal required but disabled. Review the Apple team before enabling renewal."
+            exit 1
+          elif [[ "$failed" == true ]]; then
+            echo "Match failed without a renewal request. Check the earlier errors, token access and Match password."
+            exit 1
+          else
+            echo "Certificate setup completed."
+          fi
+
+      - name: Apply workspace patches
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          shopt -s nullglob
+          patches=(patches/*)
+          if (( ${#patches[@]} )); then
+            git apply --allow-empty -v --whitespace=fix "${patches[@]}"
+          fi
+      - name: Build and sign Loop
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export GH_TOKEN="$GH_PAT"
+          export GITHUB_WORKSPACE="$PWD"
+          remote=$(git remote get-url origin)
+          [[ "$remote" =~ github\.com[:/]([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)/*$ ]] || {
+            echo "Could not determine GitHub owner from origin"; exit 1;
+          }
+          export GITHUB_REPOSITORY_OWNER="${BASH_REMATCH[1]}"
+          repo="${BASH_REMATCH[2]}"
+          export GITHUB_REPOSITORY="$GITHUB_REPOSITORY_OWNER/${repo%.git}"
+          echo "Using $GITHUB_REPOSITORY"
+          export GITHUB_REF_NAME="${CM_BRANCH:?Select a branch}"
+          export GITHUB_REF="refs/heads/$CM_BRANCH"
+          export GITHUB_SHA="$(git rev-parse HEAD)"
+          export GITHUB_RUN_NUMBER="$BUILD_NUMBER"
+          export TARGET_BRANCH="$CM_BRANCH"
+          bundle exec fastlane build_loop
+      - name: Upload signed build to TestFlight
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          export GH_TOKEN="$GH_PAT"
+          export GITHUB_WORKSPACE="$PWD"
+          remote=$(git remote get-url origin)
+          [[ "$remote" =~ github\.com[:/]([a-zA-Z0-9_.-]+)/([a-zA-Z0-9_.-]+)/*$ ]] || {
+            echo "Could not determine GitHub owner from origin"; exit 1;
+          }
+          export GITHUB_REPOSITORY_OWNER="${BASH_REMATCH[1]}"
+          repo="${BASH_REMATCH[2]}"
+          export GITHUB_REPOSITORY="$GITHUB_REPOSITORY_OWNER/${repo%.git}"
+          echo "Using $GITHUB_REPOSITORY"
+          export GITHUB_REF_NAME="${CM_BRANCH:?Select a branch}"
+          export GITHUB_REF="refs/heads/$CM_BRANCH"
+          export GITHUB_SHA="$(git rev-parse HEAD)"
+          export GITHUB_RUN_NUMBER="$BUILD_NUMBER"
+          export TARGET_BRANCH="$CM_BRANCH"
+          bundle exec fastlane release
+    artifacts:
+      - "artifacts/**/*"
+      - "buildlog/**/*"
+      - "*.ipa"
+      - "*.dSYM.zip"
